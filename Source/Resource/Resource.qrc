@@ -11,6 +11,5 @@
         <file>Font/Inter/InterDisplay-Medium.ttf</file>
         <file>Font/Inter/InterDisplay-SemiBold.ttf</file>
         <file>Font/NotoSansTC/NotoSansTC-Variable.ttf</file>
-        <file>Audio/Silence.mp3</file>
     </qresource>
 </RCC>

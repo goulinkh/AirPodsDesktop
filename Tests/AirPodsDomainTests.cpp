@@ -14,6 +14,7 @@
 
 #include <Config.h>
 #include "Source/Core/AirPods.h"
+#include "Source/Core/LowAudioLatency.h"
 #include "Source/Core/Settings.h"
 #include "Source/Core/SettingsRepository.h"
 #include "Source/Core/Update.h"
@@ -256,7 +257,7 @@ private Q_SLOTS:
     void EarDetectionTrackerSurvivesStateLoss();
     void TraceReplayPausesOnceAndResumesOnce();
     void TraceReplayFollowsAlternatingBroadcaster();
-    void PackagesCompatibleLowLatencySilence();
+    void LowLatencySilenceSourceProducesSilence();
     void LoadsSettingsThroughRepository();
     void MigratesLegacySettingsRepository();
     void PreservesExistingSettingsDuringMigration();
@@ -394,14 +395,30 @@ void AirPodsDomainTests::ResolvesAirPodsMaxUsbCDisplayName()
         QString{"AirPods Max"});
 }
 
-void AirPodsDomainTests::PackagesCompatibleLowLatencySilence()
+void AirPodsDomainTests::LowLatencySilenceSourceProducesSilence()
 {
-    QFile qrc{QString{APD_SOURCE_DIR} + "/Source/Resource/Resource.qrc"};
-    QVERIFY(qrc.open(QIODevice::ReadOnly | QIODevice::Text));
+    Core::LowAudioLatency::Details::SilenceSource source;
+    QVERIFY(source.open(QIODevice::ReadOnly | QIODevice::Unbuffered));
+    QVERIFY(source.isSequential());
+    QVERIFY(source.bytesAvailable() > 0);
 
-    const auto qrcContents = QString::fromUtf8(qrc.readAll());
-    QVERIFY(qrcContents.contains("<file>Audio/Silence.mp3</file>"));
-    QVERIFY(QFile::exists(QString{APD_SOURCE_DIR} + "/Source/Resource/Audio/Silence.mp3"));
+    // The source never runs dry, and every sample it hands out is silent.
+    for (int read = 0; read < 3; ++read) {
+        const auto samples = source.read(4096);
+        QCOMPARE(samples.size(), 4096);
+        QVERIFY(std::all_of(samples.begin(), samples.end(), [](char byte) { return byte == 0; }));
+    }
+
+    // Unsigned 8-bit audio is silent at the midpoint, not at zero. The source is unbuffered, so a
+    // format change takes effect on the very next read.
+    source.SetSampleFormat(QAudioFormat::UInt8);
+    const auto unsignedSamples = source.read(512);
+    QCOMPARE(unsignedSamples.size(), 512);
+    QVERIFY(std::all_of(unsignedSamples.begin(), unsignedSamples.end(), [](char byte) {
+        return static_cast<unsigned char>(byte) == 0x80;
+    }));
+
+    QVERIFY(source.write("x", 1) < 0);
 }
 
 void AirPodsDomainTests::ParsesAdvertisementState()
@@ -1200,18 +1217,20 @@ void AirPodsDomainTests::ParsesGitHubReleaseMetadata()
         "html_url": "%1/tag/v0.5.0",
         "prerelease": false,
         "assets": [{
-            "name": "AirPodsDesktop-0.5.0-win64.exe",
+            "name": "AirPodsDesktop-0.5.0-%2.exe",
             "size": 123456,
             "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "browser_download_url": "%1/download/v0.5.0/AirPodsDesktop-0.5.0-win64.exe"
+            "browser_download_url": "%1/download/v0.5.0/AirPodsDesktop-0.5.0-%2.exe"
         }]
     })json"}
-                              .arg(Config::UrlReleases);
+                              .arg(Config::UrlReleases)
+                              .arg(CONFIG_CPACK_SYSTEM_NAME);
     const auto release = Core::Update::Details::ParseSingleReleaseResponse(metadata.toStdString());
 
     QVERIFY(release.has_value());
     QCOMPARE(release->version, QVersionNumber(0, 5, 0));
-    QCOMPARE(release->fileName, QString{"AirPodsDesktop-0.5.0-win64.exe"});
+    QCOMPARE(
+        release->fileName, QString{"AirPodsDesktop-0.5.0-%1.exe"}.arg(CONFIG_CPACK_SYSTEM_NAME));
     QCOMPARE(release->fileSize, size_t{123456});
     QCOMPARE(
         release->sha256,
@@ -1271,6 +1290,31 @@ void AirPodsDomainTests::RejectsUpdateAssetForAnotherArchitecture()
     QVERIFY(release.has_value());
     QVERIFY(release->fileName.isEmpty());
     QVERIFY(!release->CanAutoUpdate());
+
+    // An x64 build must not install the ARM64 release, and an ARM64 build must not install x64.
+    const auto otherArchitecture = QString{CONFIG_CPACK_SYSTEM_NAME} == "winarm64"
+                                       ? QStringLiteral("win64")
+                                       : QStringLiteral("winarm64");
+    const auto otherMetadata = QString{R"json({
+        "tag_name": "v0.5.0",
+        "body": "Change log\nOther architecture",
+        "html_url": "%1/tag/v0.5.0",
+        "prerelease": false,
+        "assets": [{
+            "name": "AirPodsDesktop-0.5.0-%2.exe",
+            "size": 123456,
+            "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "browser_download_url": "%1/download/v0.5.0/AirPodsDesktop-0.5.0-%2.exe"
+        }]
+    })json"}
+                                   .arg(Config::UrlReleases)
+                                   .arg(otherArchitecture);
+
+    const auto otherRelease =
+        Core::Update::Details::ParseSingleReleaseResponse(otherMetadata.toStdString());
+    QVERIFY(otherRelease.has_value());
+    QVERIFY(otherRelease->fileName.isEmpty());
+    QVERIFY(!otherRelease->CanAutoUpdate());
 }
 
 void AirPodsDomainTests::MatchesInstallerAssetsByArchitecture()
@@ -1286,6 +1330,14 @@ void AirPodsDomainTests::MatchesInstallerAssetsByArchitecture()
     QVERIFY(!IsCompatibleInstallerAsset(portable, QStringLiteral("win64")));
     QVERIFY(IsCompatibleInstallerAsset(bridge, QStringLiteral("win32")));
     QVERIFY(!IsCompatibleInstallerAsset(installer, QStringLiteral("win32")));
+
+    // An ARM64 build must never pick the x64 installer, nor an x64 build the ARM64 one.
+    const auto arm64Installer = QStringLiteral("AirPodsDesktop-0.5.0-winarm64.exe");
+    QVERIFY(IsCompatibleInstallerAsset(arm64Installer, QStringLiteral("winarm64")));
+    QVERIFY(!IsCompatibleInstallerAsset(installer, QStringLiteral("winarm64")));
+    QVERIFY(!IsCompatibleInstallerAsset(bridge, QStringLiteral("winarm64")));
+    QVERIFY(!IsCompatibleInstallerAsset(arm64Installer, QStringLiteral("win64")));
+    QVERIFY(!IsCompatibleInstallerAsset(arm64Installer, QStringLiteral("win32")));
 }
 
 void AirPodsDomainTests::RejectsReleaseMetadataFromAnotherRepository()

@@ -19,11 +19,12 @@
 #include "TrayIcon.h"
 #include "Theme.h"
 #include "Utils.h"
+#include "HeadsetGlyph.h"
 
 #include <QFont>
 #include <QApplication>
 #include <QPainter>
-#include <QSvgRenderer>
+#include <QPainterPath>
 
 #include <Config.h>
 namespace Gui {
@@ -62,9 +63,11 @@ TrayIcon::TrayIcon(
     _menu->addAction(_actionAbout);
     _menu->addAction(_actionQuit);
 
+    // The glyph follows the taskbar's light/dark theme.
+    connect(&Theme::Manager::Instance(), &Theme::Manager::Changed, this, [this] { Repaint(); });
+
     _tray->setContextMenu(_menu);
-    _tray->setIcon(qApp->windowIcon());
-    _tray->show();
+    Repaint();
 }
 
 void TrayIcon::UpdateState(const Core::AirPods::State &state)
@@ -118,8 +121,24 @@ void TrayIcon::ShowContextMenu(const QPoint &position)
     _menu->popup(position);
 }
 
+void TrayIcon::SetReplacedByTaskbarStatus(bool replaced)
+{
+    _replacedByTaskbarStatus = replaced;
+    UpdateVisibility();
+}
+
+// The icon only shows while the headphones are connected (and the taskbar strip is not already
+// showing them). With no device bound yet it stays, so there is a way into binding and settings.
+void TrayIcon::UpdateVisibility()
+{
+    const bool connected = _status == Status::Updating && _airPodsState.has_value();
+    _tray->setVisible(_status == Status::Unbind || (connected && !_replacedByTaskbarStatus));
+}
+
 void TrayIcon::Repaint()
 {
+    UpdateVisibility();
+
     QString toolTipContent;
     Core::AirPods::Battery minBattery;
 
@@ -205,147 +224,109 @@ void TrayIcon::Repaint()
 
     std::optional<QString> iconText;
 
-    do {
-        if (minBattery.Available()) {
-            const auto drawBattery = [&] {
-                switch (_trayIconBatteryBehavior) {
-                case Core::Settings::TrayIconBatteryBehavior::Disable:
-                    return false;
-                case Core::Settings::TrayIconBatteryBehavior::WhenLowBattery:
-                    return minBattery.IsLowBattery();
-                case Core::Settings::TrayIconBatteryBehavior::Always:
-                    return true;
-                default:
-                    return false;
-                }
-            }();
-
-            if (drawBattery) {
-                iconText = QString::number(minBattery.Value());
-                break;
+    if (minBattery.Available()) {
+        const auto drawBattery = [&] {
+            switch (_trayIconBatteryBehavior) {
+            case Core::Settings::TrayIconBatteryBehavior::Disable:
+                return false;
+            case Core::Settings::TrayIconBatteryBehavior::WhenLowBattery:
+                return minBattery.IsLowBattery();
+            case Core::Settings::TrayIconBatteryBehavior::Always:
+                return true;
+            default:
+                return false;
             }
+        }();
+
+        if (drawBattery) {
+            iconText = QString::number(minBattery.Value());
         }
+    }
 
-        iconText.reset();
-    } while (false);
-
-    static const QColor kNewVersionAvailableDot = Qt::yellow;
+    const auto &theme = Theme::Manager::Instance();
     const IconRenderState nextIconRenderState{
         .text = iconText,
         .showUpdateDot = _updateReleaseInfo.has_value(),
+        .connected = _status == Status::Updating && _airPodsState.has_value(),
+        .lowBattery = minBattery.Available() && minBattery.IsLowBattery(),
+        .darkTaskbar = theme.IsSystemDark(),
     };
 
     if (_lastIconRenderState == nextIconRenderState) {
         return;
     }
 
-    auto optIcon = GenerateIcon(
-        64, nextIconRenderState.text,
-        nextIconRenderState.showUpdateDot ? std::optional<QColor>{kNewVersionAvailableDot}
-                                          : std::nullopt);
-    if (optIcon.has_value()) {
-        _tray->setIcon(QIcon{QPixmap::fromImage(optIcon.value())});
-        _lastIconRenderState = nextIconRenderState;
+    // Render every size Windows may ask for (100%-250% scaling) so the digits stay crisp instead
+    // of being downscaled from one large bitmap.
+    QIcon icon;
+    for (const int size : {16, 20, 24, 32, 40, 48, 64}) {
+        icon.addPixmap(QPixmap::fromImage(GenerateIcon(size, nextIconRenderState, theme.Accent())));
     }
+    _tray->setIcon(icon);
+    _lastIconRenderState = nextIconRenderState;
 }
 
-std::optional<QImage> TrayIcon::GenerateIcon(
-    int size, const std::optional<QString> &optText, const std::optional<QColor> &dot)
+QImage TrayIcon::GenerateIcon(int size, const IconRenderState &state, const QColor &dotColor)
 {
-    QImage result{size, size, QImage::Format_ARGB32};
-    QPainter painter{&result};
-
+    QImage result{size, size, QImage::Format_ARGB32_Premultiplied};
     result.fill(Qt::transparent);
 
-    QSvgRenderer{QString{Config::QrcIconSvg}}.render(&painter);
+    QPainter painter{&result};
+    painter.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
 
-    painter.setRenderHint(QPainter::Antialiasing);
+    // Windows draws tray glyphs plain white on a dark taskbar and near-black on a light one.
+    const QColor foreground = state.darkTaskbar ? QColor{255, 255, 255} : QColor{28, 28, 28};
+    const QColor lowColor = state.darkTaskbar ? QColor{255, 69, 58} : QColor{215, 0, 21};
+    const qreal s = size;
 
-    painter.save();
-    do {
-        if (!optText.has_value() || optText->isEmpty()) {
-            break;
-        }
-        const auto &text = optText.value();
+    const bool hasText = state.text.has_value() && !state.text->isEmpty();
 
-        static std::unordered_map<int, std::optional<QFont>> trayIconFonts;
+    painter.setBrush(foreground);
+    if (!state.connected) {
+        painter.setOpacity(0.55); // nothing connected: the same glyph, dimmed
+    }
 
-        const auto &adjustFont = [](const QString &family,
-                                    int desiredSize) -> std::optional<QFont> {
-            int lastHeight = 0;
+    if (!hasText) {
+        const qreal inset = s * 0.08;
+        DrawHeadsetGlyph(painter, QRectF{inset, inset, s - inset * 2, s - inset * 2});
+    }
+    else {
+        const auto &text = state.text.value();
 
-            for (int i = 1; i < 100; i++) {
-                QFont font{family, i};
-                font.setBold(true);
+        QFont font{QStringLiteral("Segoe UI")};
+        font.setWeight(size <= 24 ? QFont::Bold : QFont::DemiBold);
+        font.setHintingPreference(QFont::PreferFullHinting);
 
-                int currentHeight = QFontMetrics{font}.height();
-                if (currentHeight == desiredSize ||
-                    lastHeight < desiredSize && currentHeight > desiredSize) [[unlikely]]
-                {
-                    LOG(Info,
-                        "Found a suitable font for the tray icon. "
-                        "Family: '{}', desiredSize: '{}', fontHeight: '{}', fontSize: '{}'",
-                        family, desiredSize, currentHeight, i);
-                    return font;
-                }
-                lastHeight = currentHeight;
+        // Digits take a bit over the lower half of the square; shrink until "100" fits the width.
+        qreal pixelSize = s * 0.56;
+        QRectF textBox;
+        for (int i = 0; i < 8; ++i) {
+            font.setPixelSize(std::max(1, qRound(pixelSize)));
+            textBox = QFontMetricsF{font, &result}.tightBoundingRect(text);
+            if (textBox.width() <= s * 0.98) {
+                break;
             }
-
-            LOG(Warn,
-                "Cannot find a suitable font for the tray icon. Family: '{}', desiredSize: "
-                "'{}'",
-                family, desiredSize);
-
-            return std::nullopt;
-        };
-
-        auto textHeight = size * 0.8;
-
-        if (!trayIconFonts.contains(textHeight)) {
-            trayIconFonts[textHeight] = adjustFont(qApp->font().family(), textHeight);
+            pixelSize *= s * 0.98 / textBox.width();
         }
 
-        const auto &optFont = trayIconFonts[textHeight];
-        if (!optFont.has_value()) {
-            break;
-        }
-        const auto &font = optFont.value();
-        const auto &fontMetrics = QFontMetrics{font};
+        const qreal gap = std::max(1.0, s * 0.05);
+        const qreal glyphHeight = s - textBox.height() - gap;
+        DrawHeadsetGlyph(painter, QRectF{0, 0, s, glyphHeight});
 
-        const auto textWidth = fontMetrics.horizontalAdvance(text);
-        textHeight = fontMetrics.height();
-
-        constexpr auto kMargin = QSizeF{2, 0};
-
-        const auto textRect = QRectF{
-            (double)size - textWidth - kMargin.width(), size - textHeight - kMargin.height(),
-            (double)textWidth, textHeight};
-        const auto bgRect = QRectF{
-            textRect.left() - kMargin.width(), textRect.top() - kMargin.height(),
-            textRect.width() + kMargin.width() * 2, textRect.height() + kMargin.height() * 2};
-
-        painter.setPen(Qt::white);
-        painter.setBrush(QColor{255, 36, 66});
+        painter.setOpacity(1.0);
+        painter.setPen(state.lowBattery ? lowColor : foreground);
         painter.setFont(font);
+        painter.drawText(
+            QPointF{(s - textBox.width()) / 2 - textBox.left(), s - textBox.bottom()}, text);
+    }
 
-        painter.drawRoundedRect(bgRect, 10, 10);
-        painter.drawText(textRect, text);
-
-    } while (false);
-    painter.restore();
-
-    painter.save();
-    do {
-        if (!dot.has_value()) {
-            break;
-        }
-
-        const double dotDiameter = size * 0.4;
-
-        painter.setBrush(dot.value());
-        painter.drawEllipse(QRectF{size - dotDiameter, 0, dotDiameter, dotDiameter});
-    } while (false);
-    painter.restore();
+    if (state.showUpdateDot) {
+        const qreal diameter = std::max(4.0, s * 0.28);
+        painter.setOpacity(1.0);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(dotColor);
+        painter.drawEllipse(QRectF{s - diameter, 0, diameter, diameter});
+    }
 
     return result;
 }

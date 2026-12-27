@@ -24,6 +24,11 @@
 
 #include "../Core/OS/Windows.h"
 #include "Theme.h"
+#include "HeadsetGlyph.h"
+
+#include <QtMath>
+
+#include <shellapi.h>
 
 //
 // Windows 10
@@ -54,6 +59,37 @@
 // * All these windows are the same height.
 //
 
+// Windows 11's taskbar is drawn by XAML; `ReBarWindow32` is a leftover that no longer tracks the
+// task buttons. There we attach to `Shell_TrayWnd` itself and sit just left of the tray.
+static std::optional<TaskBarInfo> GetTaskBarInfoWin11(HWND hShellTrayWnd)
+{
+    HWND hTrayNotifyWnd = FindWindowExW(hShellTrayWnd, nullptr, L"TrayNotifyWnd", nullptr);
+    if (hTrayNotifyWnd == nullptr) {
+        LOG(Warn, "Find window 'TrayNotifyWnd' failed.");
+        return std::nullopt;
+    }
+
+    RECT rectShellTrayWnd{}, rectTrayNotifyWnd{};
+    if (!GetWindowRect(hShellTrayWnd, &rectShellTrayWnd) ||
+        !GetWindowRect(hTrayNotifyWnd, &rectTrayNotifyWnd))
+    {
+        LOG(Warn, "Failed to get the rect of the Windows 11 taskbar.");
+        return std::nullopt;
+    }
+
+    using Core::OS::Windows::Window::RectToQRect;
+
+    const auto qrectShellTrayWnd = RectToQRect(rectShellTrayWnd);
+    return TaskBarInfo{
+        .isHorizontal = qrectShellTrayWnd.width() > qrectShellTrayWnd.height(),
+        .hShellTrayWnd = hShellTrayWnd,
+        .hReBarWindow32 = nullptr,
+        .hMSTaskSwWClass = nullptr,
+        .rectShellTrayWnd = qrectShellTrayWnd,
+        .rectTrayNotifyWnd = RectToQRect(rectTrayNotifyWnd),
+    };
+}
+
 std::optional<TaskBarInfo> GetTaskBarInfo()
 {
     std::optional<TaskBarInfo> result;
@@ -63,6 +99,11 @@ std::optional<TaskBarInfo> GetTaskBarInfo()
         if (hShellTrayWnd == nullptr) {
             LOG(Warn, "Find window 'Shell_TrayWnd' failed.");
             break;
+        }
+
+        static const bool isWin11OrGreater = Core::OS::Windows::System::Is11OrGreater();
+        if (isWin11OrGreater) {
+            return GetTaskBarInfoWin11(hShellTrayWnd);
         }
 
         HWND hReBarWindow32 = FindWindowExW(hShellTrayWnd, nullptr, L"ReBarWindow32", nullptr);
@@ -152,11 +193,26 @@ TaskbarStatus::TaskbarStatus(QWidget *parent) : QDialog{parent}
     //
     setWindowFlags(
         windowFlags() | Qt::Tool /* | Qt::FramelessWindowHint*/ | Qt::WindowStaysOnTopHint);
+    // Windows 11 draws its XAML taskbar over any child window placed inside `Shell_TrayWnd`, so
+    // there the strip is a top-most, frameless overlay that sits on the taskbar instead.
+    if (_isWin11OrGreater) {
+        setWindowFlags(
+            windowFlags() | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        // Must be set before the native window exists so it is created as a layered window.
+        setAttribute(Qt::WA_TranslucentBackground);
+    }
 
     // Lives inside the shell's taskbar window; DWM attributes are not for it.
     setProperty(Theme::Manager::kSkipDwmProperty, true);
 
     layout()->setContentsMargins(5, 5, 5, 5);
+    // UpdatePos sizes the strip to fit the taskbar; the layout must not enforce a larger minimum.
+    layout()->setSizeConstraint(QLayout::SetNoConstraint);
+
+    // The same face and size Windows uses for the battery percentage next to the tray.
+    _compactFont = QFont{QStringLiteral("Segoe UI Variable Text")};
+    _compactFont.setPointSizeF(9);
 
     _icon.left->SetText("L");
     _icon.right->SetText("R");
@@ -206,6 +262,9 @@ void TaskbarStatus::ApplyTheme()
     const QColor iconForeground = darkTaskbar ? QColor{"#1B1B1B"} : QColor{"#FFFFFF"};
     const QColor batteryBorder = darkTaskbar ? QColor{"#C8C8C8"} : QColor{"#5A5A5A"};
 
+    _foreground = foreground;
+    _lowBatteryColor = darkTaskbar ? QColor{255, 69, 58} : QColor{215, 0, 21};
+
     SetPaletteColor(_ui.labelLeft, QPalette::WindowText, foreground);
     SetPaletteColor(_ui.labelRight, QPalette::WindowText, foreground);
 
@@ -232,17 +291,26 @@ void TaskbarStatus::UpdateVisible()
     if (_behavior != TaskbarStatusBehavior::Disable && _isStateReady) {
         if (!_isActuallyEnabled) {
             if (Enable()) {
-                _isActuallyEnabled = true;
+                SetActuallyEnabled(true);
             }
         }
     }
     else {
         if (_isActuallyEnabled) {
             if (Disable()) {
-                _isActuallyEnabled = false;
+                SetActuallyEnabled(false);
             }
         }
     }
+}
+
+void TaskbarStatus::SetActuallyEnabled(bool enabled)
+{
+    if (_isActuallyEnabled == enabled) {
+        return;
+    }
+    _isActuallyEnabled = enabled;
+    emit ShownChanged(enabled);
 }
 
 bool TaskbarStatus::Enable()
@@ -255,12 +323,19 @@ bool TaskbarStatus::Enable()
     const auto &info = optInfo.value();
 
     winId(); // makes `windowHandle()` have a value
-    windowHandle()->setParent(QWindow::fromWinId(reinterpret_cast<WId>(info.hReBarWindow32)));
+    if (!_isWin11OrGreater) {
+        windowHandle()->setParent(
+            QWindow::fromWinId(reinterpret_cast<WId>(info.hReBarWindow32)));
+    }
+
     setAttribute(Qt::WA_TranslucentBackground);
     UpdatePos(info, true);
     _isFirstTimeout = true;
     _updateTimer.start(kInitialUpdateInterval);
     show();
+    if (_isWin11OrGreater) {
+        UpdatePosWin11(info); // again, now that the native window is shown
+    }
     return true;
 }
 
@@ -282,6 +357,13 @@ bool TaskbarStatus::Disable()
 void TaskbarStatus::UpdatePos(const TaskBarInfo &info, bool enable)
 {
     LOG(Trace, "The taskbar is '{}'", info.isHorizontal ? "horizontal" : "vertical");
+
+    if (_isWin11OrGreater) {
+        if (enable) {
+            UpdatePosWin11(info);
+        }
+        return;
+    }
 
     const auto &rectMSTaskSwWClassForParent = info.rectMSTaskSwWClassForParent;
     const auto &rectReBarWindow32 = info.rectReBarWindow32;
@@ -311,6 +393,38 @@ void TaskbarStatus::UpdatePos(const TaskBarInfo &info, bool enable)
                 restored.height(), true);
         }
     }
+}
+
+void TaskbarStatus::UpdatePosWin11(const TaskBarInfo &info)
+{
+    const qreal scale = GetDpiForWindow(info.hShellTrayWnd) / 96.0;
+    const auto &taskbar = info.rectShellTrayWnd;
+    const auto &tray = info.rectTrayNotifyWnd;
+
+    // Screen pixels, set natively: the overlay is frameless, so Qt picks the client geometry up
+    // from WM_MOVE / WM_SIZE unchanged.
+    const int width = qRound(
+        (_behavior == TaskbarStatusBehavior::Text ? CompactWidth() : kFixedWidth) * scale);
+    const int gapToTray = qRound(2 * scale);
+
+    SetWindowPos(
+        reinterpret_cast<HWND>(winId()), HWND_TOPMOST, tray.left() - width - gapToTray,
+        taskbar.top(), width, taskbar.height(), SWP_NOACTIVATE);
+
+    _cachedLength = taskbar.width();
+    _cachedTrayRect = tray;
+}
+
+// Padding, glyph, gap, text, padding: laid out like the battery percentage next to the tray.
+namespace {
+constexpr int kCompactPadding = 6, kCompactGlyphHeight = 11, kCompactGap = 4;
+} // namespace
+
+int TaskbarStatus::CompactWidth() const
+{
+    const int glyphWidth = qCeil(kCompactGlyphHeight * kHeadsetGlyphAspect);
+    const int textWidth = qCeil(QFontMetricsF{_compactFont}.horizontalAdvance(_compactText));
+    return kCompactPadding * 2 + glyphWidth + kCompactGap + textWidth;
 }
 
 void TaskbarStatus::Unavailable()
@@ -349,6 +463,46 @@ void TaskbarStatus::Repaint()
             break;
         }
         const auto &state = _airPodsState.value();
+
+        if (_behavior == TaskbarStatusBehavior::Text) {
+            // Lowest earbud, like the tray icon; the case is only in the tooltip.
+            Core::AirPods::Battery minBattery;
+            for (const auto *pod : {&state.pods.left, &state.pods.right}) {
+                if (pod == &state.pods.right && Core::AirPods::HasSingleBattery(state.model)) {
+                    continue;
+                }
+                if (pod->battery.Available() &&
+                    (!minBattery.Available() || pod->battery.Value() < minBattery.Value()))
+                {
+                    minBattery = pod->battery.Value();
+                }
+            }
+
+            for (QWidget *child : std::initializer_list<QWidget *>{
+                     _icon.left, _icon.right, _ui.labelLeft, _ui.labelRight, _battery.left,
+                     _battery.right})
+            {
+                child->hide();
+            }
+
+            if (!minBattery.Available()) {
+                _isStateReady = false;
+                break;
+            }
+
+            const auto oldWidth = CompactWidth();
+            _compactText = QString{"%1%"}.arg(minBattery.Value());
+            _compactLowBattery = minBattery.IsLowBattery();
+            if (_isActuallyEnabled && oldWidth != CompactWidth()) {
+                if (const auto info = GetTaskBarInfo(); info.has_value()) {
+                    UpdatePos(info.value(), true);
+                }
+            }
+            update();
+
+            _isStateReady = true;
+            break;
+        }
 
         if (state.pods.left.battery.Available()) {
             const auto batteryValue = state.pods.left.battery.Value();
@@ -417,15 +571,19 @@ void TaskbarStatus::OnUpdateTimer()
     }
     const auto &info = optInfo.value();
 
-    bool taskbarResized = _cachedLength != (info.isHorizontal ? info.rectReBarWindow32.width()
-                                                              : info.rectReBarWindow32.height());
+    bool taskbarResized =
+        _isWin11OrGreater
+            ? _cachedLength != info.rectShellTrayWnd.width() ||
+                  _cachedTrayRect != info.rectTrayNotifyWnd
+            : _cachedLength != (info.isHorizontal ? info.rectReBarWindow32.width()
+                                                  : info.rectReBarWindow32.height());
     bool needToUpdate = taskbarResized || _isFirstTimeout;
 
     // We update the position again at the second time after the window is displayed, because the
     // first update may cause some shifting, I guess it's `setParent` causing some weird Qt bugs.
     if (_isFirstTimeout) {
         _isFirstTimeout = false;
-        _updateTimer.setInterval(kIdleUpdateInterval);
+        _updateTimer.setInterval(_isWin11OrGreater ? kOverlayUpdateInterval : kIdleUpdateInterval);
     }
 
     if (taskbarResized) {
@@ -435,6 +593,55 @@ void TaskbarStatus::OnUpdateTimer()
     if (needToUpdate) {
         UpdatePos(info, true);
     }
+
+    if (_isWin11OrGreater) {
+        RefreshOverlay(info);
+    }
+}
+
+// The Windows 11 overlay floats above the taskbar, so it must step aside whenever the taskbar is
+// not on screen (full-screen apps, an auto-hidden taskbar) and re-assert its z-order otherwise:
+// clicking the taskbar or opening Start raises the taskbar over other top-most windows.
+void TaskbarStatus::RefreshOverlay(const TaskBarInfo &info)
+{
+    if (!_isActuallyEnabled) {
+        return;
+    }
+
+    bool taskbarOnScreen = true;
+
+    QUERY_USER_NOTIFICATION_STATE notificationState{};
+    if (SUCCEEDED(SHQueryUserNotificationState(&notificationState))) {
+        taskbarOnScreen = notificationState != QUNS_BUSY &&
+                          notificationState != QUNS_RUNNING_D3D_FULL_SCREEN &&
+                          notificationState != QUNS_PRESENTATION_MODE;
+    }
+
+    MONITORINFO monitorInfo{.cbSize = sizeof(MONITORINFO)};
+    if (GetMonitorInfoW(
+            MonitorFromWindow(info.hShellTrayWnd, MONITOR_DEFAULTTOPRIMARY), &monitorInfo))
+    {
+        // An auto-hidden taskbar slides almost entirely off the monitor.
+        const QRect monitor = Core::OS::Windows::Window::RectToQRect(monitorInfo.rcMonitor);
+        if ((monitor & info.rectShellTrayWnd).height() < info.rectShellTrayWnd.height() / 2) {
+            taskbarOnScreen = false;
+        }
+    }
+
+    const auto hwnd = reinterpret_cast<HWND>(winId());
+    // Hide and show through Qt, never with `ShowWindow`: a layered window gets no WM_PAINT, so Qt
+    // would go on treating a natively re-shown strip as hidden and drop every later repaint,
+    // leaving an old battery level on screen.
+    if (!taskbarOnScreen) {
+        hide();
+        return;
+    }
+    if (!isVisible() || !IsWindowVisible(hwnd)) {
+        hide(); // resynchronizes Qt if something else hid the native window
+        show();
+        UpdatePosWin11(info);
+    }
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 void TaskbarStatus::OnSettingsChanged(TaskbarStatusBehavior value)
@@ -462,7 +669,50 @@ void TaskbarStatus::paintEvent(QPaintEvent *event)
     // painter.setOpacity(0.5);
     // painter.drawRect(rect());
 
+    if (_behavior == TaskbarStatusBehavior::Text && _isStateReady) {
+        painter.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
+
+        // A nearly transparent fill keeps the whole strip clickable, not only the glyph pixels.
+        painter.fillRect(rect(), QColor{0, 0, 0, 1});
+        if (_hovered) {
+            QColor hover = _foreground;
+            hover.setAlphaF(0.08);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(hover);
+            const int inset = std::max(2, height() / 8);
+            painter.drawRoundedRect(QRectF{rect().adjusted(0, inset, 0, -inset)}, 4, 4);
+        }
+
+        const qreal glyphWidth = kCompactGlyphHeight * kHeadsetGlyphAspect;
+        const QRectF glyphRect{
+            (qreal)kCompactPadding, (height() - kCompactGlyphHeight) / 2.0, glyphWidth,
+            (qreal)kCompactGlyphHeight};
+        painter.setBrush(_foreground);
+        DrawHeadsetGlyph(painter, glyphRect);
+
+        painter.setPen(_compactLowBattery ? _lowBatteryColor : _foreground);
+        painter.setFont(_compactFont);
+        painter.drawText(
+            QRectF{glyphRect.right() + kCompactGap, 0, (qreal)width(), (qreal)height()},
+            Qt::AlignLeft | Qt::AlignVCenter, _compactText);
+        return;
+    }
+
     QDialog::paintEvent(event);
+}
+
+void TaskbarStatus::enterEvent(QEnterEvent *event)
+{
+    _hovered = true;
+    update();
+    QDialog::enterEvent(event);
+}
+
+void TaskbarStatus::leaveEvent(QEvent *event)
+{
+    _hovered = false;
+    update();
+    QDialog::leaveEvent(event);
 }
 
 void TaskbarStatus::mouseReleaseEvent(QMouseEvent *event)

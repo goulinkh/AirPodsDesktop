@@ -40,7 +40,9 @@
 #include "Source/Gui/Widget/AnimationView.h"
 #include "Source/Gui/MainWindowPresentation.h"
 #include "Source/Gui/Widget/FadeOverlay.h"
+#include "Source/Core/OS/Windows.h"
 #include "Source/Gui/SettingsWindow.h"
+#include "Source/Gui/TaskbarStatus.h"
 #include "Source/Gui/Theme.h"
 #include "Source/Gui/TrayIcon.h"
 #include "Source/Gui/UpdateWindow.h"
@@ -737,6 +739,59 @@ private Q_SLOTS:
         QVERIFY(!lidSafety->isActive());
         emit qApp->applicationStateChanged(Qt::ApplicationInactive);
         QVERIFY(autoHide->isActive());
+    }
+
+    void MainWindowOpenedByTheUserTakesActivationAndClosesWithoutIt()
+    {
+        QWidget other;
+        other.show();
+        other.activateWindow();
+        if (!QTest::qWaitForWindowActive(&other, 2000)) {
+            QSKIP("Windows did not let the test process take the foreground.");
+        }
+
+        // Opened by itself (the case lid): the app in use keeps the focus.
+        Gui::MainWindow window;
+        window.ShowWithoutActivating();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QVERIFY(!window.isActiveWindow());
+
+        // Opened by the user: it takes activation, so losing it again closes the popup.
+        window.Show();
+        QTRY_VERIFY(window.isActiveWindow());
+        other.activateWindow();
+        QTRY_VERIFY(!window.isVisible());
+
+        // The same from hidden, as when the taskbar strip is clicked.
+        window.Show();
+        QTRY_VERIFY(window.isActiveWindow());
+        other.activateWindow();
+        QTRY_VERIFY(!window.isVisible());
+    }
+
+    void TaskbarStripKeepsPaintingAfterItsWindowWasHidden()
+    {
+        if (!Core::OS::Windows::System::Is11OrGreater()) {
+            QSKIP("The overlay strip is only used on Windows 11.");
+        }
+
+        Core::AirPods::State state;
+        state.model = Core::AirPods::Model::AirPods_Max_USB_C;
+        state.pods.left.battery = state.pods.right.battery = Core::AirPods::Battery{0};
+
+        Gui::TaskbarStatus strip;
+        emit strip.OnSettingsChangedSafely(Core::Settings::TaskbarStatusBehavior::Text);
+        strip.UpdateState(state);
+        const auto hwnd = reinterpret_cast<HWND>(strip.winId());
+        if (!QTest::qWaitForWindowExposed(&strip, 2000)) {
+            QSKIP("The taskbar is not on screen.");
+        }
+
+        // What a full-screen app causes: the native window goes away and comes back later. Qt
+        // must know it is back, or it silently drops every repaint and old numbers stay up.
+        ShowWindow(hwnd, SW_HIDE);
+        QTRY_VERIFY(IsWindowVisible(hwnd));
+        QTRY_VERIFY(strip.windowHandle()->isExposed());
     }
 
     void MainWindowDissolvesTheBatteryRow()

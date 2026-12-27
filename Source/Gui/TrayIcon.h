@@ -23,6 +23,7 @@
 #include <QSystemTrayIcon>
 #include <QMenu>
 #include <QAction>
+#include <QPainter>
 
 #include "../Core/AirPods.h"
 #include "../Core/QuickConnect.h"
@@ -52,6 +53,8 @@ public:
     void Unbind();
     void VersionUpdateAvailable(const Core::Update::ReleaseInfo &releaseInfo);
     void ShowContextMenu(const QPoint &position);
+    // The taskbar strip already shows the headset and battery; avoid showing it twice.
+    void SetReplacedByTaskbarStatus(bool replaced);
 
 Q_SIGNALS:
     void OnTrayIconBatteryChangedSafely(Core::Settings::TrayIconBatteryBehavior value);
@@ -64,6 +67,9 @@ private:
     struct IconRenderState {
         std::optional<QString> text;
         bool showUpdateDot{false};
+        bool connected{false};
+        bool lowBattery{false};
+        bool darkTaskbar{true};
 
         bool operator==(const IconRenderState &rhs) const = default;
     };
@@ -78,6 +84,7 @@ private:
     Core::Settings::TrayIconBatteryBehavior _trayIconBatteryBehavior{
         Core::Settings::TrayIconBatteryBehavior::Disable};
     Status _status{Status::Unavailable};
+    bool _replacedByTaskbarStatus{false};
     std::optional<Core::AirPods::State> _airPodsState;
     std::optional<QString> _displayName;
     std::optional<Core::Update::ReleaseInfo> _updateReleaseInfo;
@@ -87,10 +94,10 @@ private:
 
     void ShowMainWindow();
     void Repaint();
+    void UpdateVisibility();
     void ExecuteTrayActivation(TrayActivationAction action);
 
-    static std::optional<QImage>
-    GenerateIcon(int size, const std::optional<QString> &optText, const std::optional<QColor> &dot);
+    static QImage GenerateIcon(int size, const IconRenderState &state, const QColor &dotColor);
 
     void OnNewVersionClicked();
     void OnSettingsClicked();

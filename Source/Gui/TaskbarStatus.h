@@ -35,6 +35,8 @@ struct TaskBarInfo {
     bool isHorizontal;
     HWND hShellTrayWnd, hReBarWindow32, hMSTaskSwWClass;
     QRect rectReBarWindow32, rectMSTaskSwWClass, rectMSTaskSwWClassForParent;
+    // Windows 11 only: the notification area (tray), in screen coordinates.
+    QRect rectShellTrayWnd, rectTrayNotifyWnd;
 };
 
 namespace Gui {
@@ -128,6 +130,7 @@ public:
     void SetToolTip(const QString &text);
 
 Q_SIGNALS:
+    void ShownChanged(bool shown);
     void OnSettingsChangedSafely(TaskbarStatusBehavior value);
     void ShowMainWindowRequested();
     void ShowTrayMenuRequested(const QPoint &position);
@@ -138,6 +141,8 @@ private:
 
     constexpr static inline auto kInitialUpdateInterval{100ms};
     constexpr static inline auto kIdleUpdateInterval{2s};
+    // The Windows 11 overlay re-checks its z-order and the full-screen state this often.
+    constexpr static inline auto kOverlayUpdateInterval{250ms};
 
     Ui::TaskbarStatus _ui;
     Helper::Sides<MiniIcon *> _icon = {new MiniIcon{this}, new MiniIcon{this}};
@@ -147,6 +152,13 @@ private:
     bool _isWin11OrGreater{false}, _isActuallyEnabled{false}, _isStateReady{false},
         _isFirstTimeout{false};
     int _cachedLength{0};
+    QRect _cachedTrayRect;
+    // Compact "headset 85%" text mode, painted directly like Windows' battery indicator.
+    QString _compactText;
+    bool _compactLowBattery{false};
+    QColor _foreground{Qt::white}, _lowBatteryColor{255, 69, 58};
+    QFont _compactFont;
+    bool _hovered{false};
     QTimer _updateTimer;
     std::optional<Core::AirPods::State> _airPodsState;
     Status _status{Status::Unavailable};
@@ -159,6 +171,10 @@ private:
     bool Enable();
     bool Disable();
     void UpdatePos(const TaskBarInfo &info, bool enable);
+    void UpdatePosWin11(const TaskBarInfo &info);
+    void RefreshOverlay(const TaskBarInfo &info);
+    int CompactWidth() const;
+    void SetActuallyEnabled(bool enabled);
     void Repaint();
 
     void OnUpdateTimer();
@@ -166,6 +182,8 @@ private:
 
     void paintEvent(QPaintEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void enterEvent(QEnterEvent *event) override;
+    void leaveEvent(QEvent *event) override;
 
     UTILS_QT_DISABLE_ESC_QUIT(QDialog);
     UTILS_QT_REGISTER_LANGUAGECHANGE(QDialog, [this] {

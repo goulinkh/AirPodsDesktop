@@ -21,14 +21,54 @@
 #include <chrono>
 #include <memory>
 
-#include <QAudioOutput>
-#include <QMediaPlayer>
+#include <QAudioDevice>
+#include <QAudioSink>
+#include <QIODevice>
+#include <QMediaDevices>
 #include <QTimer>
 
 using namespace std::chrono_literals;
 
 namespace Core::LowAudioLatency {
 
+namespace Details {
+
+// An endless source of silent samples for a pull-mode `QAudioSink`.
+class SilenceSource : public QIODevice
+{
+    Q_OBJECT
+
+public:
+    using QIODevice::QIODevice;
+
+    // Unsigned 8-bit samples are silent at 0x80; every other format is silent at zero.
+    void SetSampleFormat(QAudioFormat::SampleFormat format);
+
+    bool isSequential() const override
+    {
+        return true;
+    }
+    qint64 bytesAvailable() const override;
+
+protected:
+    qint64 readData(char *data, qint64 maxSize) override;
+    qint64 writeData(const char *, qint64) override
+    {
+        return -1;
+    }
+
+private:
+    char _fillByte{0};
+};
+
+} // namespace Details
+
+// Keeps an output stream of silence open while the bound device is connected, so the audio path
+// stays awake and the first sound is not delayed or clipped.
+//
+// The stream writes silent samples straight to the audio device. It used to loop a silent MP3
+// through `QMediaPlayer`, whose FFmpeg playback thread could start spinning a full CPU core after
+// hours of looping.
 class Controller : public QObject
 {
     Q_OBJECT
@@ -43,8 +83,13 @@ Q_SIGNALS:
 
 private:
     constexpr static inline auto kRetryInterval = 30s;
-    std::unique_ptr<QMediaPlayer> _mediaPlayer;
-    std::unique_ptr<QAudioOutput> _audioOutput;
+    // Roughly how much silence the sink buffers. A larger buffer means fewer wakeups.
+    constexpr static inline auto kBufferDuration = 200ms;
+
+    QMediaDevices _mediaDevices;
+    Details::SilenceSource _silence;
+    std::unique_ptr<QAudioSink> _audioSink;
+    QAudioDevice _audioDevice;
     QTimer _initTimer;
     bool _inited{false}, _enabled{false}, _deviceConnected{false};
 
@@ -53,10 +98,11 @@ private:
     void ResetAudio();
     void Control(bool enable);
     void SetDeviceConnected(bool connected);
+    void OnAudioOutputsChanged();
+    void OnSinkStateChanged(QAudio::State state);
 
     void Start();
     void Stop();
-    void OnError(QMediaPlayer::Error error);
 };
 
 } // namespace Core::LowAudioLatency

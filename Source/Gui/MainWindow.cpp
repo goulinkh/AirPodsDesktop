@@ -18,6 +18,7 @@
 
 #include "MainWindow.h"
 
+#include <QApplication>
 #include <QScreen>
 #include <QCursor>
 #include <QFontMetrics>
@@ -815,7 +816,17 @@ void MainWindow::showEvent(QShowEvent *event)
     BeginShow(true);
 }
 
+// Opened by the user. Qt shows tool windows without activating them, and the taskbar strip never
+// takes activation either, so ask for it: `event` closes the popup when activation is lost.
+//
 void MainWindow::Show()
+{
+    ShowPopup();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::ShowPopup()
 {
     if (isVisible()) {
         BeginShow(false);
@@ -831,7 +842,7 @@ void MainWindow::Show()
 void MainWindow::ShowWithoutActivating()
 {
     setAttribute(Qt::WA_ShowWithoutActivating, true);
-    Show();
+    ShowPopup();
     setAttribute(Qt::WA_ShowWithoutActivating, false);
 }
 
@@ -895,5 +906,19 @@ void MainWindow::closeEvent(QCloseEvent *event)
 {
     event->ignore();
     DoHide();
+}
+
+// Clicking anywhere outside the popup takes activation away from it, so it slides out like a
+// flyout. A popup that opened by itself without activation (the case lid opened) is unaffected.
+// Activation moving to one of our own windows (e.g. a dialog opened from the popup) keeps it.
+bool MainWindow::event(QEvent *event)
+{
+    if (event->type() == QEvent::WindowDeactivate && _isVisible) {
+        const QWidget *active = QApplication::activeWindow();
+        if (active == nullptr || (active != this && !isAncestorOf(active))) {
+            DoHide();
+        }
+    }
+    return QDialog::event(event);
 }
 } // namespace Gui

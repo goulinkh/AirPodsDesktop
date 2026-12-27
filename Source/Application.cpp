@@ -313,6 +313,9 @@ void ApdApplication::ConnectGuiComponents()
     connect(
         _taskbarStatus.get(), &Gui::TaskbarStatus::ShowTrayMenuRequested, _trayIcon.get(),
         &Gui::TrayIcon::ShowContextMenu);
+    connect(
+        _taskbarStatus.get(), &Gui::TaskbarStatus::ShownChanged, _trayIcon.get(),
+        &Gui::TrayIcon::SetReplacedByTaskbarStatus);
 
     connect(
         _mainWindow.get(), &Gui::MainWindow::SilentUpdateAvailable, _trayIcon.get(),

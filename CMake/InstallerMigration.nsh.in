@@ -1,9 +1,9 @@
 SetRegView 64
 ReadRegStr $R0 HKLM \
   "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "PROCESSOR_ARCHITECTURE"
-StrCmp $R0 "AMD64" apd_check_windows_version
+StrCmp $R0 "@APD_INSTALLER_PROCESSOR_ARCHITECTURE@" apd_check_windows_version
 MessageBox MB_OK|MB_ICONSTOP \
-  "AirPodsDesktop requires Windows 10 or Windows 11 x64. 32-bit Windows and ARM64 are not supported." \
+  "This AirPodsDesktop installer is built for @APD_INSTALLER_PROCESSOR_ARCHITECTURE@ Windows 10 or Windows 11, but this computer is $R0. Download the installer for this computer." \
   /SD IDOK
 Abort
 

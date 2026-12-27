@@ -54,8 +54,19 @@ endif()
 if (NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "AirPodsDesktop no longer supports Win32. Configure with -A x64.")
 endif()
-if (NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
-    message(FATAL_ERROR "AirPodsDesktop supports the x64 ABI only; ARM64 is not supported.")
+if (NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(x64|ARM64)$")
+    message(FATAL_ERROR "AirPodsDesktop supports the x64 and ARM64 ABIs only.")
+endif()
+
+# CPack names every 64-bit Windows package "win64", ARM64 included. The updater selects the release
+# asset by this name (`CONFIG_CPACK_SYSTEM_NAME`), so an ARM64 build needs a name of its own or it
+# would download the x64 installer. The installer refuses to run on any other processor.
+if (CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+    set(CPACK_SYSTEM_NAME "winarm64")
+    set(APD_INSTALLER_PROCESSOR_ARCHITECTURE "ARM64")
+else()
+    set(CPACK_SYSTEM_NAME "win64")
+    set(APD_INSTALLER_PROCESSOR_ARCHITECTURE "AMD64")
 endif()
 if (MSVC_VERSION LESS 1930)
     message(FATAL_ERROR "AirPodsDesktop requires Visual Studio 2022 or newer.")
@@ -598,10 +609,17 @@ target_include_directories(${PROJECT_NAME} PRIVATE "${PROJECT_BINARY_DIR}/Source
 
 if (MSVC)
     if (APD_QT_DEPLOY)
+        # A cross-compiled Qt (e.g. ARM64 target with x64 host tools) needs windeployqt pointed at
+        # the target Qt's qtpaths, otherwise it deploys the host architecture's DLLs.
+        set(APD_WINDEPLOYQT_ARGS "")
+        if (QT_HOST_PATH AND EXISTS "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_BINS}/qtpaths.bat")
+            set(APD_WINDEPLOYQT_ARGS --qtpaths "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_BINS}/qtpaths.bat")
+        endif()
         add_custom_command(
             TARGET ${PROJECT_NAME}
             POST_BUILD
             COMMAND $<TARGET_FILE:Qt6::windeployqt>
+                    ${APD_WINDEPLOYQT_ARGS}
                     --no-compiler-runtime
                     "${APD_BINARY_OUT_DIR}/${PROJECT_NAME}.exe"
             COMMENT "Deploying Qt..."
